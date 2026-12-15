@@ -26,6 +26,56 @@ def ass_time(sec: float) -> str:
     return f"{h}:{m:02d}:{s:05.2f}"
 
 
+def srt_time(sec: float) -> str:
+    ms = round(sec * 1000)
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def estimate_duration(text: str) -> float:
+    """대사 길이를 초 단위로 어림한다. 짧은 대사는 최소 1.2초 보여준다."""
+    return max(1.2, min(6.0, 0.45 + len(text.replace(" ", "")) * 0.16))
+
+
+def normalize_subtitles(items: list) -> list[dict]:
+    """대사 목록을 자막 목록으로 바꾼다.
+
+    각 항목은 "화자: 대사" 문자열이거나 dict다. start/end가 없으면
+    앞 자막 뒤에 대사 길이에 맞춘 구간을 자동으로 붙인다.
+    """
+    subs: list[dict] = []
+    cursor = 0.0
+    for item in items:
+        if isinstance(item, str):
+            speaker, sep, text = item.partition(":")
+            sub = {"text": text.strip()} if sep else {"text": item.strip()}
+            if sep and speaker.strip():
+                sub["speaker"] = speaker.strip()
+        else:
+            sub = dict(item)
+        start = float(sub.get("start", cursor))
+        end = float(sub.get("end", start + estimate_duration(sub["text"])))
+        sub["start"], sub["end"] = start, max(end, start + 0.1)
+        cursor = sub["end"] + 0.2
+        subs.append(sub)
+    return subs
+
+
+def write_srt(path: Path, subs: list[dict]) -> None:
+    blocks = []
+    for i, sub in enumerate(subs, 1):
+        text = sub["text"]
+        if sub.get("speaker"):
+            text = f"[{sub['speaker']}] {text}"
+        blocks.append(
+            f"{i}\n{srt_time(float(sub['start']))} --> "
+            f"{srt_time(float(sub['end']))}\n{text}"
+        )
+    path.write_text("\n\n".join(blocks) + "\n", encoding="utf-8")
+
+
 def write_ass(path: Path, subs: list[dict], width: int, height: int) -> None:
     lines = [
         "[Script Info]",
@@ -81,9 +131,12 @@ def build(config_path: Path) -> Path:
     filters.append(f"{concat_in}concat=n={len(clips)}:v=1:a=0[vcat]")
 
     video_label = "[vcat]"
-    if cfg.get("subtitles"):
+    dialogue = cfg.get("subtitles") or cfg.get("dialogue")
+    if dialogue:
+        subs = normalize_subtitles(dialogue)
         ass_path = output.with_suffix(".ass")
-        write_ass(ass_path, cfg["subtitles"], width, height)
+        write_ass(ass_path, subs, width, height)
+        write_srt(output.with_suffix(".srt"), subs)
         # ffmpeg subtitles 필터용 경로 이스케이프
         esc = str(ass_path).replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
         filters.append(f"[vcat]subtitles='{esc}'[vout]")

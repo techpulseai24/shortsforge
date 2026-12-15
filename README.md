@@ -26,7 +26,8 @@ python3 shortsforge.py examples/demo.json
 ```
 
 - `clips`: 순서대로 이어붙일 클립. `start`와 `duration`(초)으로 구간을 자릅니다.
-- `subtitles`: `start`, `end`, `speaker`(선택), `text`. ASS 자막으로 입혀집니다.
+- `subtitles`: `start`, `end`, `speaker`(선택), `text`. ASS 자막으로 입혀지고 SRT 파일도 함께 만들어집니다.
+- `dialogue`: `"화자: 대사"` 문자열 목록. 시각을 안 적으면 대사 길이에 맞춰 자막 구간을 자동으로 잡습니다.
 - `voices`: 장면별 음성 파일과 시작 시각(`start`, 초).
 - `thumbnail`: 뽑을 시각(`at`)과 얹을 문구(`text`).
 - `upload`: 제목·설명·태그를 담은 업로드 패킷 파일을 함께 만듭니다.
@@ -41,6 +42,7 @@ python3 shortsforge.py examples/demo.json
 - [x] 업로드 패킷 생성
 - [ ] 간단한 웹 화면
 - [ ] 배경음악 덕킹
+- [x] 대사 목록에서 자막(SRT/ASS) 자동 생성
 - [ ] 자막 스타일 프리셋
 
 ## 라이선스
