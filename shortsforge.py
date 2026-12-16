@@ -76,7 +76,29 @@ def write_srt(path: Path, subs: list[dict]) -> None:
     path.write_text("\n\n".join(blocks) + "\n", encoding="utf-8")
 
 
+# 화자별 자막 색상 팔레트 (ASS는 &HAABBGGRR 순서). 등장 순서대로 배정한다.
+SPEAKER_COLORS = [
+    "&H00FFFFFF",  # 흰색
+    "&H0000D7FF",  # 금색
+    "&H00FF9E5E",  # 하늘색
+    "&H009E8BFF",  # 분홍
+    "&H007CFC00",  # 연두
+    "&H00FF7F50",  # 산호
+]
+
+
+def speaker_styles(subs: list[dict]) -> dict[str, str]:
+    """화자 이름 → ASS 스타일 이름. 화자가 없으면 빈 dict."""
+    styles: dict[str, str] = {}
+    for sub in subs:
+        speaker = sub.get("speaker")
+        if speaker and speaker not in styles:
+            styles[speaker] = f"Speaker{len(styles) + 1}"
+    return styles
+
+
 def write_ass(path: Path, subs: list[dict], width: int, height: int) -> None:
+    styles = speaker_styles(subs)
     lines = [
         "[Script Info]",
         "ScriptType: v4.00+",
@@ -90,17 +112,26 @@ def write_ass(path: Path, subs: list[dict], width: int, height: int) -> None:
         "MarginL, MarginR, MarginV, Encoding",
         "Style: Default,Noto Sans CJK KR,44,&H00FFFFFF,&H000000FF,&H00000000,"
         "&H64000000,-1,0,0,0,100,100,0,0,1,3,1,2,40,40,90,1",
+    ]
+    for i, style in enumerate(styles.values()):
+        color = SPEAKER_COLORS[i % len(SPEAKER_COLORS)]
+        lines.append(
+            f"Style: {style},Noto Sans CJK KR,44,{color},&H000000FF,&H00000000,"
+            "&H64000000,-1,0,0,0,100,100,0,0,1,3,1,2,40,40,90,1"
+        )
+    lines += [
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
     for sub in subs:
         text = sub["text"].replace("\n", r"\N")
+        style = styles.get(sub.get("speaker", ""), "Default")
         if sub.get("speaker"):
             text = f"[{sub['speaker']}] {text}"
         lines.append(
             f"Dialogue: 0,{ass_time(float(sub['start']))},{ass_time(float(sub['end']))},"
-            f"Default,,0,0,0,,{text}"
+            f"{style},,0,0,0,,{text}"
         )
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
