@@ -136,6 +136,51 @@ def write_ass(path: Path, subs: list[dict], width: int, height: int) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _atempo_chain(factor: float) -> list[str]:
+    """atempo 한 번에 걸 수 있는 범위(0.5~2.0)로 쪼갠다."""
+    parts = []
+    while factor > 2.0:
+        parts.append("atempo=2.0")
+        factor /= 2.0
+    while factor < 0.5:
+        parts.append("atempo=0.5")
+        factor /= 0.5
+    parts.append(f"atempo={factor:.6g}")
+    return parts
+
+
+def voice_filter(voice: dict) -> str:
+    """음성 항목의 pitch/speed/volume을 ffmpeg 오디오 필터로 바꾼다.
+
+    pitch: 음높이 배율(0.5~2.0, 기본 1.0). 길이는 그대로 유지한다.
+    speed: 재생 속도 배율(0.5~2.0, 기본 1.0). 음높이는 그대로 유지한다.
+    volume: 볼륨 배율(0~3.0, 기본 1.0).
+    셋 다 기본값이면 빈 문자열을 돌려준다.
+    """
+    pitch = float(voice.get("pitch", 1.0))
+    speed = float(voice.get("speed", 1.0))
+    volume = float(voice.get("volume", 1.0))
+    for name, value, lo, hi in (
+        ("pitch", pitch, 0.5, 2.0),
+        ("speed", speed, 0.5, 2.0),
+        ("volume", volume, 0.0, 3.0),
+    ):
+        if not lo <= value <= hi:
+            raise ValueError(f"voices.{name}는 {lo}~{hi} 사이여야 합니다: {value}")
+
+    parts: list[str] = []
+    if pitch != 1.0:
+        # 샘플레이트를 속여 음높이를 바꾸고, atempo로 길이를 되돌린다.
+        # 입력 샘플레이트와 무관하게 동작하도록 먼저 44100으로 맞춘다.
+        parts += ["aresample=44100", f"asetrate={44100 * pitch:.6g}", "aresample=44100"]
+        parts += _atempo_chain(1.0 / pitch)
+    if speed != 1.0:
+        parts += _atempo_chain(speed)
+    if volume != 1.0:
+        parts.append(f"volume={volume:.6g}")
+    return ",".join(parts)
+
+
 def build(config_path: Path) -> Path:
     if not shutil.which("ffmpeg"):
         raise SystemExit("ffmpeg가 필요합니다. 설치 후 다시 실행해 주세요.")
@@ -160,8 +205,8 @@ def build(config_path: Path) -> Path:
         )
     concat_in = "".join(f"[v{i}]" for i in range(len(clips)))
     filters.append(f"{concat_in}concat=n={len(clips)}:v=1:a=0[vcat]")
-
     video_label = "[vcat]"
+
     dialogue = cfg.get("subtitles") or cfg.get("dialogue")
     if dialogue:
         subs = normalize_subtitles(dialogue)
@@ -179,7 +224,9 @@ def build(config_path: Path) -> Path:
         for j, voice in enumerate(voices):
             inputs += ["-i", str((base / voice["file"]).resolve())]
             delay = int(float(voice.get("start", 0)) * 1000)
-            filters.append(f"[{offset + j}:a]adelay={delay}|{delay}[a{j}]")
+            chain = voice_filter(voice)
+            chain = f"{chain}," if chain else ""
+            filters.append(f"[{offset + j}:a]{chain}adelay={delay}|{delay}[a{j}]")
         mix_in = "".join(f"[a{j}]" for j in range(len(voices)))
         filters.append(
             f"{mix_in}amix=inputs={len(voices)}:duration=longest:normalize=0,apad[aout]"
