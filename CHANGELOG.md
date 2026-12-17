@@ -5,6 +5,8 @@
 - 대사 목록(`dialogue`)에서 자막 구간을 자동으로 잡아 SRT/ASS 생성
 - 화자별 자막 색상 자동 배정 (등장 순서대로 6색 순환)
 - voices 항목에 pitch/speed/volume 조절 추가 (길이 유지 음높이 변경)
+- 배경음악(`bgm`) 추가: 대사 구간에서 볼륨 자동 덕킹, 페이드·반복 재생 조절
+- 자막 편집 추가: 자막별 글자·`start`/`end`/`duration`/`offset` 조절, 전체 싱크 `subtitle_offset`, 번호로 고치는 `subtitle_edits`
 
 ## 0.1.0
 

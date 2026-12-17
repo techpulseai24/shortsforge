@@ -2,7 +2,9 @@
 """ShortsForge — 설정 파일 하나로 세로 쇼츠를 조립하는 작은 CLI.
 
 클립 이어붙이기, 9:16 변환, 자막(ASS) 입히기, 장면별 음성 합치기,
-썸네일 프레임 추출, 업로드 패킷 생성을 FFmpeg로 처리한다.
+대사 구간에서 자동으로 낮아지는 배경음악, 자막 글자·싱크 편집,
+썸네일 프레임 추출,
+업로드 패킷 생성을 FFmpeg로 처리한다.
 """
 from __future__ import annotations
 
@@ -39,28 +41,159 @@ def estimate_duration(text: str) -> float:
     return max(1.2, min(6.0, 0.45 + len(text.replace(" ", "")) * 0.16))
 
 
-def normalize_subtitles(items: list) -> list[dict]:
-    """대사 목록을 자막 목록으로 바꾼다.
+def _subtitle_number(value, label: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{label}는 숫자여야 합니다: {value!r}")
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{label}는 숫자여야 합니다: {value!r}") from None
 
-    각 항목은 "화자: 대사" 문자열이거나 dict다. start/end가 없으면
-    앞 자막 뒤에 대사 길이에 맞춘 구간을 자동으로 붙인다.
+
+def _apply_subtitle_timing(sub: dict, edit: dict, label: str) -> None:
+    """자막 한 개에 시간 편집을 적용한다.
+
+    start/end는 절대 시각(초), duration은 표시 길이(초)다. offset은
+    구간 전체를 앞뒤로 밀고(양수면 늦게), start_offset/end_offset은
+    시작/끝만 따로 움직인다. 한 편집에 같이 있으면 절대 시각·길이를
+    먼저 정한 뒤 offset, start_offset/end_offset 순으로 적용한다.
     """
+    if "start" in edit:
+        sub["start"] = _subtitle_number(edit["start"], f"{label}.start")
+    if "end" in edit:
+        sub["end"] = _subtitle_number(edit["end"], f"{label}.end")
+    if "duration" in edit:
+        duration = _subtitle_number(edit["duration"], f"{label}.duration")
+        if duration <= 0:
+            raise ValueError(f"{label}.duration은 0보다 커야 합니다: {duration}")
+        sub["end"] = sub["start"] + duration
+    offset = edit.get("offset", edit.get("shift"))
+    if offset is not None:
+        shift = _subtitle_number(offset, f"{label}.offset")
+        sub["start"] += shift
+        sub["end"] += shift
+    if "start_offset" in edit:
+        sub["start"] += _subtitle_number(
+            edit["start_offset"], f"{label}.start_offset")
+    if "end_offset" in edit:
+        sub["end"] += _subtitle_number(edit["end_offset"], f"{label}.end_offset")
+
+
+def _apply_subtitle_text(sub: dict, edit: dict, label: str) -> None:
+    """자막 글자와 화자를 바꾼다. speaker를 빈 문자열로 주면 화자를 지운다."""
+    if "text" in edit:
+        if not isinstance(edit["text"], str) or not edit["text"].strip():
+            raise ValueError(f"{label}.text는 비어 있지 않은 문자열이어야 합니다")
+        sub["text"] = edit["text"].strip()
+    if "speaker" in edit:
+        speaker = edit["speaker"]
+        if speaker is None or (isinstance(speaker, str) and not speaker.strip()):
+            sub.pop("speaker", None)
+        elif isinstance(speaker, str):
+            sub["speaker"] = speaker.strip()
+        else:
+            raise ValueError(f"{label}.speaker는 문자열이어야 합니다")
+    if "hidden" in edit:
+        sub["_hidden"] = bool(edit["hidden"])
+    if edit.get("delete"):
+        sub["_hidden"] = True
+
+
+def normalize_subtitles(items: list, offset: float = 0.0,
+                        edits: list | None = None) -> list[dict]:
+    """대사 목록을 편집 가능한 자막 목록으로 바꾼다.
+
+    각 항목은 "화자: 대사" 문자열이거나 dict다. dict에서는 text를 직접
+    고칠 수 있고, start/end(절대 시각), duration(표시 길이),
+    offset(구간 전체 이동), start_offset/end_offset(시작·끝만 이동),
+    hidden(숨기기)을 줄 수 있다. start/end가 없으면 앞 자막 뒤에
+    대사 길이에 맞춘 구간을 자동으로 붙이며, offset은 그 자동 구간만
+    밀고 다음 자막의 자동 시작에는 영향을 주지 않는다.
+
+    offset 인자는 전체 자막 싱크를 한꺼번에 미는 값(초, 양수면 늦게)이다.
+    edits는 원래 목록의 1번부터 세는 index로 특정 자막만 골라
+    text/speaker/start/end/duration/offset/start_offset/end_offset/hidden을
+    덮어쓰는 목록이라, 자동 생성된 dialogue의 글자와 싱크도 고칠 수 있다.
+    같은 index를 여러 번 적으면 순서대로 적용된다.
+    """
+    global_offset = _subtitle_number(offset, "subtitle_offset")
     subs: list[dict] = []
     cursor = 0.0
-    for item in items:
+    for i, item in enumerate(items, 1):
+        label = f"subtitles[{i}]"
         if isinstance(item, str):
             speaker, sep, text = item.partition(":")
             sub = {"text": text.strip()} if sep else {"text": item.strip()}
             if sep and speaker.strip():
                 sub["speaker"] = speaker.strip()
+            raw: dict = {}
+        elif isinstance(item, dict):
+            raw = item
+            sub = {}
+            _apply_subtitle_text(sub, raw, label)
+            if "text" not in sub:
+                raise ValueError(f"{label}.text가 필요합니다")
         else:
-            sub = dict(item)
-        start = float(sub.get("start", cursor))
-        end = float(sub.get("end", start + estimate_duration(sub["text"])))
-        sub["start"], sub["end"] = start, max(end, start + 0.1)
-        cursor = sub["end"] + 0.2
+            raise ValueError(f"{label}는 문자열이나 객체여야 합니다")
+
+        duration = None
+        if "duration" in raw:
+            duration = _subtitle_number(raw["duration"], f"{label}.duration")
+            if duration <= 0:
+                raise ValueError(f"{label}.duration은 0보다 커야 합니다: {duration}")
+        if "start" in raw:
+            start = _subtitle_number(raw["start"], f"{label}.start")
+        elif "end" in raw and duration is not None:
+            start = _subtitle_number(raw["end"], f"{label}.end") - duration
+        else:
+            start = cursor
+        if duration is not None:
+            end = start + duration
+        elif "end" in raw:
+            end = _subtitle_number(raw["end"], f"{label}.end")
+        else:
+            end = start + estimate_duration(sub["text"])
+        # 자동 배치는 편집 전 구간을 기준으로 이어 붙인다.
+        cursor = max(cursor, end + 0.2)
+
+        sub["start"], sub["end"] = start, end
+        timing = {k: raw[k] for k in
+                  ("offset", "shift", "start_offset", "end_offset") if k in raw}
+        _apply_subtitle_timing(sub, timing, label)
+        if global_offset:
+            sub["start"] += global_offset
+            sub["end"] += global_offset
         subs.append(sub)
-    return subs
+
+    for j, edit in enumerate(edits or [], 1):
+        label = f"subtitle_edits[{j}]"
+        if not isinstance(edit, dict):
+            raise ValueError(f"{label}는 객체여야 합니다")
+        index = edit.get("index", edit.get("n"))
+        if isinstance(index, bool) or not isinstance(index, int) \
+                or not 1 <= index <= len(subs):
+            raise ValueError(
+                f"{label}.index는 1~{len(subs)} 사이 정수여야 합니다: {index!r}")
+        _apply_subtitle_text(subs[index - 1], edit, label)
+        _apply_subtitle_timing(subs[index - 1], edit, label)
+
+    result: list[dict] = []
+    for i, sub in enumerate(subs, 1):
+        if sub.pop("_hidden", False):
+            continue
+        if sub["end"] <= 0:
+            raise ValueError(f"자막 {i}번 구간이 0초 이전에 끝납니다: "
+                             f"{sub['start']}~{sub['end']}")
+        sub["start"] = max(0.0, sub["start"])
+        if sub["end"] <= sub["start"]:
+            raise ValueError(f"자막 {i}번은 end가 start보다 커야 합니다: "
+                             f"{sub['start']}~{sub['end']}")
+        clean = {"text": sub["text"], "start": sub["start"], "end": sub["end"]}
+        if sub.get("speaker"):
+            clean["speaker"] = sub["speaker"]
+        result.append(clean)
+    result.sort(key=lambda s: (s["start"], s["end"]))
+    return result
 
 
 def write_srt(path: Path, subs: list[dict]) -> None:
@@ -181,6 +314,91 @@ def voice_filter(voice: dict) -> str:
     return ",".join(parts)
 
 
+def bgm_settings(bgm) -> dict:
+    """bgm 설정을 검증하고 기본값을 채운 dict로 돌려준다.
+
+    문자열이면 파일 경로로 본다. dict 항목:
+    file: 배경음악 파일 (필수)
+    volume: 평소 볼륨 배율(0~3.0, 기본 0.35)
+    duck: 대사 구간에서 volume에 곱할 비율(0~1.0, 기본 0.25)
+    fade: 대사 시작 전/종료 후 볼륨이 오르내리는 시간(초, 0~2.0, 기본 0.25)
+    loop: 영상이 끝날 때까지 반복할지 여부(기본 True)
+    start: 배경음악 파일에서 시작할 위치(초, 기본 0)
+    """
+    if isinstance(bgm, str):
+        bgm = {"file": bgm}
+    if not isinstance(bgm, dict) or not bgm.get("file"):
+        raise ValueError("bgm에는 file이 필요합니다")
+    settings = {
+        "file": bgm["file"],
+        "volume": float(bgm.get("volume", 0.35)),
+        "duck": float(bgm.get("duck", 0.25)),
+        "fade": float(bgm.get("fade", 0.25)),
+        "loop": bool(bgm.get("loop", True)),
+        "start": float(bgm.get("start", 0)),
+    }
+    for name, lo, hi in (("volume", 0.0, 3.0), ("duck", 0.0, 1.0),
+                         ("fade", 0.0, 2.0), ("start", 0.0, float("inf"))):
+        if not lo <= settings[name] <= hi:
+            raise ValueError(f"bgm.{name}는 {lo}~{hi} 사이여야 합니다: {settings[name]}")
+    return settings
+
+
+def dialogue_intervals(subs: list[dict], fade: float = 0.25) -> list[tuple[float, float]]:
+    """자막 구간을 정렬하고, 겹치거나 페이드보다 짧게 떨어진 구간을 합친다.
+
+    짧은 침묵마다 볼륨이 오르내리면 오히려 거슬리므로, 간격이
+    페이드 시간의 두 배 이하이면 한 구간으로 이어서 낮춘다.
+    """
+    spans = sorted(
+        (max(0.0, float(s["start"])), float(s["end"]))
+        for s in subs if float(s["end"]) > float(s["start"])
+    )
+    merged: list[tuple[float, float]] = []
+    for start, end in spans:
+        if merged and start - merged[-1][1] <= 2 * fade:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def bgm_gain_at(t: float, intervals: list[tuple[float, float]],
+                duck: float, fade: float) -> float:
+    """시각 t에서 평소 볼륨에 곱할 비율. 대사 구간이면 duck, 밖이면 1.
+
+    구간 시작 fade초 전부터 선형으로 내려가고, 종료 후 fade초에 걸쳐
+    다시 올라온다. bgm_volume_filter의 식과 같은 계산이다.
+    """
+    depth = 0.0
+    for start, end in intervals:
+        if fade > 0:
+            ramp = min((t - (start - fade)) / fade, ((end + fade) - t) / fade, 1.0)
+        else:
+            ramp = 1.0 if start <= t <= end else 0.0
+        depth = max(depth, min(1.0, max(0.0, ramp)))
+    return 1.0 - (1.0 - duck) * depth
+
+
+def bgm_volume_filter(settings: dict, intervals: list[tuple[float, float]]) -> str:
+    """배경음악 볼륨 필터. 대사 구간이 없거나 duck=1이면 고정 볼륨."""
+    volume, duck, fade = settings["volume"], settings["duck"], settings["fade"]
+    if not intervals or duck == 1.0 or volume == 0.0:
+        return f"volume={volume:.6g}"
+    ramps = []
+    for start, end in intervals:
+        if fade > 0:
+            ramps.append(
+                f"clip(min((t-({start - fade:.6g}))/{fade:.6g},"
+                f"(({end + fade:.6g})-t)/{fade:.6g}),0,1)"
+            )
+        else:
+            ramps.append(f"between(t,{start:.6g},{end:.6g})")
+    depth = ramps[0] if len(ramps) == 1 else f"max({','.join(ramps)})"
+    expr = f"{volume:.6g}*(1-{1.0 - duck:.6g}*{depth})"
+    return f"volume='{expr}':eval=frame"
+
+
 def build(config_path: Path) -> Path:
     if not shutil.which("ffmpeg"):
         raise SystemExit("ffmpeg가 필요합니다. 설치 후 다시 실행해 주세요.")
@@ -208,8 +426,14 @@ def build(config_path: Path) -> Path:
     video_label = "[vcat]"
 
     dialogue = cfg.get("subtitles") or cfg.get("dialogue")
+    subs: list[dict] = []
     if dialogue:
-        subs = normalize_subtitles(dialogue)
+        subs = normalize_subtitles(
+            dialogue,
+            offset=cfg.get("subtitle_offset", cfg.get("subtitles_offset", 0.0)),
+            edits=cfg.get("subtitle_edits", cfg.get("subtitles_edits")),
+        )
+    if subs:
         ass_path = output.with_suffix(".ass")
         write_ass(ass_path, subs, width, height)
         write_srt(output.with_suffix(".srt"), subs)
@@ -219,18 +443,45 @@ def build(config_path: Path) -> Path:
         video_label = "[vout]"
 
     audio_label = None
+    next_input = len(clips)
     if voices:
-        offset = len(clips)
+        offset = next_input
         for j, voice in enumerate(voices):
             inputs += ["-i", str((base / voice["file"]).resolve())]
             delay = int(float(voice.get("start", 0)) * 1000)
             chain = voice_filter(voice)
             chain = f"{chain}," if chain else ""
             filters.append(f"[{offset + j}:a]{chain}adelay={delay}|{delay}[a{j}]")
+        next_input += len(voices)
         mix_in = "".join(f"[a{j}]" for j in range(len(voices)))
         filters.append(
-            f"{mix_in}amix=inputs={len(voices)}:duration=longest:normalize=0,apad[aout]"
+            f"{mix_in}amix=inputs={len(voices)}:duration=longest:normalize=0[avoice]"
         )
+        audio_label = "[avoice]"
+
+    if cfg.get("bgm"):
+        settings = bgm_settings(cfg["bgm"])
+        if settings["loop"]:
+            inputs += ["-stream_loop", "-1"]
+        if settings["start"]:
+            inputs += ["-ss", str(settings["start"])]
+        inputs += ["-i", str((base / settings["file"]).resolve())]
+        total = sum(float(clip["duration"]) for clip in clips)
+        intervals = dialogue_intervals(subs, settings["fade"])
+        filters.append(
+            f"[{next_input}:a]aresample=44100,atrim=0:{total:.6g},"
+            f"asetpts=PTS-STARTPTS,{bgm_volume_filter(settings, intervals)}[abgm]"
+        )
+        if audio_label:
+            filters.append(
+                f"{audio_label}[abgm]amix=inputs=2:duration=longest:"
+                "normalize=0,apad[aout]"
+            )
+        else:
+            filters.append("[abgm]apad[aout]")
+        audio_label = "[aout]"
+    elif audio_label:
+        filters.append(f"{audio_label}apad[aout]")
         audio_label = "[aout]"
 
     cmd = ["ffmpeg", "-y", *inputs, "-filter_complex", ";".join(filters),
