@@ -399,6 +399,80 @@ def bgm_volume_filter(settings: dict, intervals: list[tuple[float, float]]) -> s
     return f"volume='{expr}':eval=frame"
 
 
+def upload_packet(meta: dict, output_name: str = "output.mp4") -> str:
+    """제목·설명·태그를 업로드 화면에 그대로 복사할 수 있는 패킷으로 만든다.
+
+    meta 항목:
+    title: 영상 제목 (필수, 100자 이내)
+    description: 설명 (선택)
+    tags: 태그 목록 (선택, 중복·빈 값은 정리)
+    hashtags: 설명 끝에 붙일 해시태그 목록 (선택, 없으면 태그에서 생성)
+    pinned_comment: 고정 댓글 문구 (선택)
+    checklist: 업로드 설정 체크리스트를 넣을지 여부 (기본 True)
+    """
+    if not isinstance(meta, dict):
+        raise ValueError("upload는 객체여야 합니다")
+    title = str(meta.get("title", "")).strip()
+    if not title:
+        raise ValueError("upload.title이 필요합니다")
+    if len(title) > 100:
+        raise ValueError(f"upload.title은 100자 이내여야 합니다: {len(title)}자")
+
+    tags: list[str] = []
+    for tag in meta.get("tags", []) or []:
+        tag = str(tag).strip().lstrip("#")
+        if tag and tag not in tags:
+            tags.append(tag)
+
+    raw_hashtags = meta.get("hashtags")
+    if raw_hashtags is None:
+        hashtags = [t.replace(" ", "") for t in tags[:5]]
+    else:
+        hashtags = []
+        for tag in raw_hashtags or []:
+            tag = str(tag).strip().lstrip("#").replace(" ", "")
+            if tag and tag not in hashtags:
+                hashtags.append(tag)
+
+    description = str(meta.get("description", "")).strip()
+    if hashtags:
+        tag_line = " ".join(f"#{tag}" for tag in hashtags)
+        description = f"{description}\n\n{tag_line}" if description else tag_line
+
+    lines = [f"# 업로드 패킷 — {output_name}", "", "## 제목", title, "",
+             "## 설명", description or "(설명 없음)", ""]
+    if tags:
+        lines += ["## 태그 (쉼표 구분, 그대로 복사)", ", ".join(tags), ""]
+    pinned = str(meta.get("pinned_comment", "")).strip()
+    if pinned:
+        lines += ["## 고정 댓글", pinned, ""]
+    if meta.get("checklist", True):
+        lines += [
+            "## 업로드 체크리스트",
+            "- [ ] 공개 범위 확인",
+            "- [ ] 변경된 콘텐츠(합성 미디어) 표시 여부 확인",
+            "- [ ] 아동용 여부 확인",
+            "- [ ] 유료 프로모션 여부 확인",
+            "- [ ] 리믹스 허용 여부 확인",
+            "- [ ] 언어 설정 확인",
+            "- [ ] 썸네일 확인",
+            "",
+        ]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def write_upload_packet(cfg: dict, base: Path) -> Path:
+    """설정의 upload 항목으로 패킷 파일만 만든다. 영상 빌드는 하지 않는다."""
+    meta = cfg.get("upload")
+    if not meta:
+        raise ValueError("설정에 upload 항목이 없습니다")
+    output = (base / cfg.get("output", "output.mp4")).resolve()
+    packet = output.with_name(output.stem + "-upload-packet.md")
+    packet.parent.mkdir(parents=True, exist_ok=True)
+    packet.write_text(upload_packet(meta, output.name), encoding="utf-8")
+    return packet
+
+
 def build(config_path: Path) -> Path:
     if not shutil.which("ffmpeg"):
         raise SystemExit("ffmpeg가 필요합니다. 설치 후 다시 실행해 주세요.")
@@ -505,17 +579,8 @@ def build(config_path: Path) -> Path:
              "-frames:v", "1", "-vf", vf, str(thumb_path)])
         print(f"thumbnail: {thumb_path}")
 
-    meta = cfg.get("upload")
-    if meta:
-        packet = output.with_name(output.stem + "-upload-packet.md")
-        tags = ", ".join(meta.get("tags", []))
-        packet.write_text(
-            f"# {meta.get('title', output.stem)}\n\n"
-            f"{meta.get('description', '')}\n\n"
-            f"태그: {tags}\n",
-            encoding="utf-8",
-        )
-        print(f"upload packet: {packet}")
+    if cfg.get("upload"):
+        print(f"upload packet: {write_upload_packet(cfg, base)}")
 
     print(f"done: {output}")
     return output
@@ -524,8 +589,15 @@ def build(config_path: Path) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(description="ShortsForge — 쇼츠 조립 도구")
     parser.add_argument("config", type=Path, help="프로젝트 설정 JSON")
+    parser.add_argument("--packet-only", action="store_true",
+                        help="영상은 만들지 않고 업로드 패킷 파일만 생성")
     args = parser.parse_args()
-    build(args.config.resolve())
+    config_path = args.config.resolve()
+    if args.packet_only:
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        print(f"upload packet: {write_upload_packet(cfg, config_path.parent)}")
+        return
+    build(config_path)
 
 
 if __name__ == "__main__":

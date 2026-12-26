@@ -51,7 +51,11 @@ python3 shortsforge.py examples/demo.json
     - `loop`: 영상이 끝날 때까지 반복할지 여부 (기본 `true`)
     - `start`: 배경음악 파일에서 시작할 위치(초, 기본 0)
 - `thumbnail`: 뽑을 시각(`at`)과 얹을 문구(`text`).
-- `upload`: 제목·설명·태그를 담은 업로드 패킷 파일을 함께 만듭니다.
+- `upload`: 제목·설명·태그를 업로드 화면에 그대로 복사할 수 있는 패킷 파일로 만듭니다. 설명 끝 해시태그는 `hashtags`로 직접 정하거나 태그에서 자동 생성하고, `pinned_comment`(고정 댓글)와 업로드 체크리스트도 함께 넣을 수 있습니다. 영상 없이 패킷만 뽑으려면 `--packet-only`를 붙입니다.
+
+    ```bash
+    python3 shortsforge.py examples/demo.json --packet-only
+    ```
 - `width`/`height`/`fps`: 기본값 720×1280, 24fps.
 
 ## 로드맵
