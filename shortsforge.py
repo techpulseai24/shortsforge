@@ -99,8 +99,64 @@ def _apply_subtitle_text(sub: dict, edit: dict, label: str) -> None:
         sub["_hidden"] = True
 
 
+def probe_media_duration(path: Path) -> float:
+    """ffprobe로 미디어 파일 길이를 초 단위로 읽는다."""
+    if not shutil.which("ffprobe"):
+        raise ValueError("음성 길이를 읽으려면 ffprobe가 필요합니다")
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+        capture_output=True, text=True)
+    try:
+        duration = float(result.stdout.strip())
+    except ValueError:
+        raise ValueError(f"음성 길이를 읽을 수 없습니다: {path}") from None
+    if duration <= 0:
+        raise ValueError(f"음성 길이가 0보다 커야 합니다: {path} ({duration})")
+    return duration
+
+
+def voice_timings(voices: list, base: Path, probe=probe_media_duration):
+    """음성 목록에서 자막용 (시작 시각, 실제 재생 길이) 목록을 만든다.
+
+    길이는 파일에서 읽되, 항목에 duration을 적어 두면 그 값을 쓴다.
+    speed를 준 음성은 재생 길이가 duration/speed로 줄어든다
+    (pitch는 길이를 바꾸지 않는다). start가 없는 음성은 앞 음성이
+    끝난 뒤 0.2초 간격으로 이어지는 것으로 본다.
+    """
+    starts: list[float] = []
+    durations: list[float] = []
+    cursor = 0.0
+    for i, voice in enumerate(voices, 1):
+        label = f"voices[{i}]"
+        if not isinstance(voice, dict) or not voice.get("file"):
+            raise ValueError(f"{label}.file이 필요합니다")
+        if "duration" in voice:
+            duration = _subtitle_number(voice["duration"], f"{label}.duration")
+            if duration <= 0:
+                raise ValueError(f"{label}.duration은 0보다 커야 합니다: {duration}")
+        else:
+            duration = probe((base / voice["file"]).resolve())
+        speed = _subtitle_number(voice.get("speed", 1.0), f"{label}.speed")
+        if not 0.5 <= speed <= 2.0:
+            raise ValueError(f"{label}.speed는 0.5~2.0 사이여야 합니다: {speed}")
+        duration /= speed
+        if "start" in voice:
+            start = _subtitle_number(voice["start"], f"{label}.start")
+            if start < 0:
+                raise ValueError(f"{label}.start는 0 이상이어야 합니다: {start}")
+        else:
+            start = cursor
+        starts.append(start)
+        durations.append(duration)
+        cursor = max(cursor, start + duration + 0.2)
+    return starts, durations
+
+
 def normalize_subtitles(items: list, offset: float = 0.0,
-                        edits: list | None = None) -> list[dict]:
+                        edits: list | None = None,
+                        voice_starts: list | None = None,
+                        voice_durations: list | None = None) -> list[dict]:
     """대사 목록을 편집 가능한 자막 목록으로 바꾼다.
 
     각 항목은 "화자: 대사" 문자열이거나 dict다. dict에서는 text를 직접
@@ -115,6 +171,11 @@ def normalize_subtitles(items: list, offset: float = 0.0,
     text/speaker/start/end/duration/offset/start_offset/end_offset/hidden을
     덮어쓰는 목록이라, 자동 생성된 dialogue의 글자와 싱크도 고칠 수 있다.
     같은 index를 여러 번 적으면 순서대로 적용된다.
+
+    voice_starts/voice_durations를 주면 순서가 같은 음성의 시작 시각과
+    실제 길이에 맞춰 자동 구간을 잡는다. 자막에 start/end/duration을
+    직접 적은 경우에는 그 값을 우선한다. 음성이 자막보다 적으면
+    남는 자막은 대사 길이 추정으로 이어 붙인다.
     """
     global_offset = _subtitle_number(offset, "subtitle_offset")
     subs: list[dict] = []
@@ -141,16 +202,30 @@ def normalize_subtitles(items: list, offset: float = 0.0,
             duration = _subtitle_number(raw["duration"], f"{label}.duration")
             if duration <= 0:
                 raise ValueError(f"{label}.duration은 0보다 커야 합니다: {duration}")
+        voice_duration = None
+        if voice_durations is not None and i - 1 < len(voice_durations):
+            voice_duration = _subtitle_number(
+                voice_durations[i - 1], f"voice_durations[{i}]")
+            if voice_duration <= 0:
+                raise ValueError(
+                    f"voice_durations[{i}]는 0보다 커야 합니다: {voice_duration}")
         if "start" in raw:
             start = _subtitle_number(raw["start"], f"{label}.start")
-        elif "end" in raw and duration is not None:
-            start = _subtitle_number(raw["end"], f"{label}.end") - duration
+        elif "end" in raw and (duration is not None or voice_duration is not None):
+            start = _subtitle_number(raw["end"], f"{label}.end") \
+                - (duration if duration is not None else voice_duration)
+        elif voice_starts is not None and i - 1 < len(voice_starts):
+            start = _subtitle_number(voice_starts[i - 1], f"voice_starts[{i}]")
+            if start < 0:
+                raise ValueError(f"voice_starts[{i}]는 0 이상이어야 합니다: {start}")
         else:
             start = cursor
         if duration is not None:
             end = start + duration
         elif "end" in raw:
             end = _subtitle_number(raw["end"], f"{label}.end")
+        elif voice_duration is not None:
+            end = start + voice_duration
         else:
             end = start + estimate_duration(sub["text"])
         # 자동 배치는 편집 전 구간을 기준으로 이어 붙인다.
@@ -502,10 +577,21 @@ def build(config_path: Path) -> Path:
     dialogue = cfg.get("subtitles") or cfg.get("dialogue")
     subs: list[dict] = []
     if dialogue:
+        # 기본값: 음성이 있으면 실제 음성 길이에 맞춰 자막 시간을 잡는다.
+        # "subtitle_timing": "estimate"이면 대사 길이 추정만 쓴다.
+        timing = cfg.get("subtitle_timing", "voice" if voices else "estimate")
+        if timing not in ("voice", "estimate"):
+            raise ValueError(
+                f'subtitle_timing은 "voice"나 "estimate"여야 합니다: {timing!r}')
+        voice_starts = voice_durations = None
+        if timing == "voice" and voices:
+            voice_starts, voice_durations = voice_timings(voices, base)
         subs = normalize_subtitles(
             dialogue,
             offset=cfg.get("subtitle_offset", cfg.get("subtitles_offset", 0.0)),
             edits=cfg.get("subtitle_edits", cfg.get("subtitles_edits")),
+            voice_starts=voice_starts,
+            voice_durations=voice_durations,
         )
     if subs:
         ass_path = output.with_suffix(".ass")

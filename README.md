@@ -42,6 +42,7 @@ python3 shortsforge.py examples/demo.json
     ]
     ```
 - `voices`: 장면별 음성 파일과 시작 시각(`start`, 초). `pitch`(음높이)·`speed`(속도)·`volume`(볼륨) 배율을 선택으로 줄 수 있습니다.
+- 자막 시간 자동 계산: `voices`가 있으면 자막을 순서대로 음성에 맞춰, 음성 시작 시각부터 실제 음성 길이(`speed` 반영)까지 표시합니다. 자막에 `start`/`end`/`duration`을 직접 적으면 그 값이 우선하고, 음성보다 많은 자막은 대사 길이 추정으로 이어 붙입니다. 음성 길이를 직접 아는 경우 음성 항목에 `duration`(초)을 적어 둘 수 있습니다. 추정만 쓰려면 `"subtitle_timing": "estimate"`로 끕니다.
 - `bgm`: 배경음악. 대사(자막) 구간에서는 볼륨이 자동으로 낮아졌다가 끝나면 다시 올라옵니다.
   - 파일 경로 문자열만 써도 됩니다: `"bgm": "bgm.mp3"` (기본 볼륨 0.35, 대사 구간 25%로 덕킹, 0.25초 페이드, 반복 재생)
   - 세부 조절: `"bgm": {"file": "bgm.mp3", "volume": 0.4, "duck": 0.25, "fade": 0.25, "loop": true, "start": 0}`
@@ -69,6 +70,7 @@ python3 shortsforge.py examples/demo.json
 - [x] 배경음악 덕킹
 - [x] 대사 목록에서 자막(SRT/ASS) 자동 생성
 - [x] 자막 글자·시간/싱크 편집 (`subtitle_offset`, `subtitle_edits`)
+- [x] 음성 길이에 맞춘 자막 시간 자동 계산 (`subtitle_timing`)
 - [ ] 자막 스타일 프리셋
 
 ## 라이선스
